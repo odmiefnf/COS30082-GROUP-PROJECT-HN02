@@ -244,6 +244,20 @@ class WebController:
         self.processing_ms = None
         self.mirror_preview = True
         self.show_hud = True
+        self.gesture_enabled = True
+        self.gesture_available = False
+        self.gesture_recognizer = None
+        self.gesture_text = "—"
+        self.gesture_label = None
+        self.gesture_confidence = None
+        self.gesture_bbox = None
+        self.gesture_updated_at = float("-inf")
+        self._gesture_last_run_at = float("-inf")
+        self._gesture_streak_label = None
+        self._gesture_streak_count = 0
+        self._gesture_last_action_at = float("-inf")
+        self._gesture_action_seq = 0
+        self.gesture_action = None
         self.emotion_scores = {}
         self.emotion_top = None
         self.profile_count = 0
@@ -300,6 +314,7 @@ class WebController:
                 {"time": "09:01:00", "kind": "checkin", "text": "Demo student A checked in (Automatic)"},
             ]
         else:
+            self._init_gesture_recognizer()
             self._start_worker()
             self._pump_thread = threading.Thread(target=self._pump_loop, daemon=True)
             self._pump_thread.start()
@@ -635,6 +650,72 @@ class WebController:
                                and not result.get("manual_review_pending") and not capture_pending
                                and not dialog_open)
 
+    def _init_gesture_recognizer(self):
+        checkpoint = getattr(self.args, "gesture_checkpoint", None) or (PROJECT / "results/hand_gesture/best_model.pt")
+        checkpoint = Path(checkpoint)
+        if not checkpoint.is_file():
+            return
+        try:
+            from hand_gesture.infer import HandGestureRecognizer
+            self.gesture_recognizer = HandGestureRecognizer(checkpoint, device="cpu")
+            self.gesture_available = True
+        except Exception:
+            self.gesture_recognizer = None
+            self.gesture_available = False
+
+    _GESTURE_ACTIONS = {
+        "thumbs_up": "open_register",
+        "peace": "capture_shot",
+        "open_palm": "request_cancel_register",
+        "ok": "confirm_cancel",
+        "fist": "dismiss_cancel",
+    }
+
+    def _process_gesture(self, rgb, now):
+        if not self.gesture_enabled or self.gesture_recognizer is None:
+            return
+        if now - self._gesture_last_run_at < 0.14:
+            return
+        self._gesture_last_run_at = now
+        try:
+            pred = self.gesture_recognizer.predict_frame(rgb)
+        except Exception:
+            return
+        with self.lock:
+            if pred is None or not pred.get("confident"):
+                self._gesture_streak_label = None
+                self._gesture_streak_count = 0
+                if now - self.gesture_updated_at > 0.7:
+                    self.gesture_text = "—"
+                    self.gesture_label = None
+                    self.gesture_confidence = None
+                    self.gesture_bbox = None
+                return
+            label = pred["label"]
+            pct = int(round(pred["confidence"] * 100))
+            self.gesture_label = label
+            self.gesture_confidence = pred["confidence"]
+            self.gesture_text = f"{pred['icon']} {pred['display_label']} · {pct}%"
+            self.gesture_bbox = pred.get("bbox")
+            self.gesture_updated_at = now
+            if label == self._gesture_streak_label:
+                self._gesture_streak_count += 1
+            else:
+                self._gesture_streak_label = label
+                self._gesture_streak_count = 1
+            action = self._GESTURE_ACTIONS.get(label)
+            if action and self._gesture_streak_count >= 3 and now - self._gesture_last_action_at >= 2.0:
+                self._gesture_last_action_at = now
+                self._gesture_streak_count = 0
+                self._gesture_action_seq += 1
+                self.gesture_action = {
+                    "seq": self._gesture_action_seq,
+                    "action": action,
+                    "label": label,
+                    "display_label": pred["display_label"],
+                    "icon": pred["icon"],
+                }
+
     def _handle_preview(self, update):
         with self.lock:
             if not self.running or update["stream_id"] != self.stream_id:
@@ -645,7 +726,13 @@ class WebController:
                 return
             analysis = self.last_analysis
             mirror = self.mirror_preview
+            gesture_enabled = self.gesture_enabled
             self.preview_fps = _measured_fps(self.preview_times, now)
+        if gesture_enabled and self.gesture_recognizer is not None:
+            self._process_gesture(sample.rgb, now)
+        with self.lock:
+            g_bbox = self.gesture_bbox if (gesture_enabled and now - self.gesture_updated_at <= 0.6) else None
+            g_text = self.gesture_text if g_bbox is not None else None
         image = Image.fromarray(sample.rgb)
         if mirror:  # mirror before drawing so name labels read normally
             image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
@@ -664,6 +751,12 @@ class WebController:
                 _draw_corners(draw, box, color)
                 if name:
                     _draw_label(draw, box, name, color)
+        if g_bbox is not None and g_text:
+            draw = ImageDraw.Draw(image)
+            gx, gy, gw, gh = g_bbox
+            gbox = (image.width - gx - gw, gy, gw, gh) if mirror else (gx, gy, gw, gh)
+            _draw_corners(draw, gbox, "#38bdf8")
+            _draw_label(draw, gbox, g_text, "#38bdf8")
         def encode(picture):
             buf = io.BytesIO()
             picture.save(buf, format="JPEG", quality=82)
@@ -767,6 +860,12 @@ class WebController:
                 "processing_ms": self.processing_ms,
                 "mirror_preview": self.mirror_preview,
                 "show_hud": self.show_hud,
+                "gesture_enabled": self.gesture_enabled,
+                "gesture_available": self.gesture_available,
+                "gesture_text": self.gesture_text if self.gesture_enabled else "Off",
+                "gesture_label": self.gesture_label if self.gesture_enabled else None,
+                "gesture_confidence": self.gesture_confidence if self.gesture_enabled else None,
+                "gesture_action": self.gesture_action if self.gesture_enabled else None,
                 "model_info": self.model_info,
                 "spoof_count": len(self.spoof_events),
                 "activity": self.activity_log[:12],
@@ -1040,6 +1139,15 @@ class WebController:
                 self.mirror_preview = bool(payload["mirror_preview"])
             if "show_hud" in payload:
                 self.show_hud = bool(payload["show_hud"])
+            if "gesture_enabled" in payload:
+                self.gesture_enabled = bool(payload["gesture_enabled"])
+                if not self.gesture_enabled:
+                    self.gesture_text = "—"
+                    self.gesture_label = None
+                    self.gesture_confidence = None
+                    self.gesture_bbox = None
+                    self._gesture_streak_label = None
+                    self._gesture_streak_count = 0
             if "stable_frames" in payload:
                 frames = int(payload["stable_frames"])
                 if not 1 <= frames <= 5:
@@ -1058,6 +1166,7 @@ class WebController:
         return {
             "mirror_preview": self.mirror_preview,
             "show_hud": self.show_hud,
+            "gesture_enabled": self.gesture_enabled,
             "stable_frames": self.stable_frames_target,
             "liveness_smooth_window": self.liveness_smooth_window,
         }
@@ -1105,6 +1214,8 @@ class WebController:
             self._cleanup_import_dir(op_id)
         with self.frame_cond:
             self.frame_cond.notify_all()
+        if self.gesture_recognizer is not None:
+            self.gesture_recognizer.close()
         if self.worker is not None and self.worker.is_alive():
             self.worker.join(timeout=1.2)  # then main() force-exits rather than hang on a camera driver
 
@@ -1323,6 +1434,7 @@ def main(argv=None):
     parser.add_argument("--identity-config", type=Path, default=PROJECT / "results/identity_app_config.json")
     parser.add_argument("--liveness-checkpoint", type=Path, default=DEFAULT_LIVENESS_CHECKPOINT)
     parser.add_argument("--emotion-checkpoint", type=Path, default=PROJECT / "results/emotion_fer_mnv3/best_model.pt")
+    parser.add_argument("--gesture-checkpoint", type=Path, default=PROJECT / "results/hand_gesture/best_model.pt")
     parser.add_argument("--database", type=Path, default=PROJECT / "data/attendance/profiles.sqlite3")
     parser.add_argument("--session", default=datetime.now().astimezone().strftime("%Y-%m-%d"))
     parser.add_argument("--camera", type=int, default=0)

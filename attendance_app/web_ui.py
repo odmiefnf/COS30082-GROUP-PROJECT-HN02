@@ -340,8 +340,9 @@ HTML_PAGE = r"""<!doctype html>
   .banner.danger .banner-title { color: var(--rose-ink); }
   .banner-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
 
-  /* 3 KPI cards */
-  .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
+  /* 4 KPI cards */
+  .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 14px; }
+  @media (max-width: 900px) { .stats-grid { grid-template-columns: repeat(2, 1fr); } }
   @media (max-width: 640px) { .stats-grid { grid-template-columns: 1fr; } }
   .stat-card {
     background: var(--card); border: 1px solid var(--border); border-radius: 14px;
@@ -603,6 +604,13 @@ HTML_PAGE = r"""<!doctype html>
             <div class="stat-body">
               <div class="caption">Expression</div>
               <div class="stat-val" id="valExpression">—</div>
+            </div>
+          </div>
+          <div class="stat-card" id="cardGesture">
+            <div class="stat-strip"></div>
+            <div class="stat-body">
+              <div class="caption">Hand Gesture</div>
+              <div class="stat-val" id="valGesture">—</div>
             </div>
           </div>
         </div>
@@ -907,6 +915,10 @@ HTML_PAGE = r"""<!doctype html>
           <label class="switch"><input type="checkbox" id="optHud" checked></label>
         </div>
         <div class="setting-row">
+          <div><strong>Touchless hand gestures</strong><div style="font-size:12px;color:var(--muted);">👍 Open Register · ✌️ Capture shot · ✋ Ask to cancel (👌 OK confirm / ✊ Fist keep)</div></div>
+          <label class="switch"><input type="checkbox" id="optGesture" checked></label>
+        </div>
+        <div class="setting-row">
           <div><strong>Confirmation frames</strong><div style="font-size:12px;color:var(--muted);">Consecutive live verified frames before auto check-in</div></div>
           <select id="optStable" style="width:105px;">
             <option value="1">1 frame</option><option value="2">2 frames</option>
@@ -945,6 +957,19 @@ HTML_PAGE = r"""<!doctype html>
     </div>
   </section>
 </main>
+
+<!-- MODAL: GESTURE CANCEL CONFIRMATION -->
+<div class="backdrop" id="modalGestureCancel">
+  <div class="modal" style="max-width:460px;">
+    <h2>Cancel registration?</h2>
+    <p class="modal-sub">Hand gesture <strong>✋ Open Palm</strong> requested cancelling registration and returning to the Live attendance page. Pending captured shots will be cleared.</p>
+    <div class="countdown-pill" id="gestureCancelLive" style="margin-bottom:14px;">Show 👌 OK to confirm · ✊ Fist to keep registering</div>
+    <div class="btn-row" style="justify-content:flex-end;">
+      <button class="btn btn-secondary" id="btnGestureCancelKeep">✊ Keep registering</button>
+      <button class="btn btn-danger" id="btnGestureCancelConfirm">👌 Confirm cancel</button>
+    </div>
+  </div>
+</div>
 
 <!-- MODAL: MANUAL REVIEW -->
 <div class="backdrop" id="modalReview">
@@ -1038,7 +1063,7 @@ HTML_PAGE = r"""<!doctype html>
 <script>
 const EMOTIONS = ["happy", "neutral", "surprise", "sad", "angry", "fear", "disgust"];
 const $ = id => document.getElementById(id);
-let lastState = null, lastNoticeId = 0, videoActive = false, currentPage = "live";
+let lastState = null, lastNoticeId = 0, lastGestureActionSeq = 0, gestureCancelPending = false, videoActive = false, currentPage = "live";
 let profilesCache = [], selectedProfileId = null, histRows = [];
 let activeReviewId = null, activeAppId = null;
 let importPerson = null, importBusy = false;
@@ -1431,6 +1456,7 @@ function renderState(s) {
     $("sessionInput").value = s.session;
     $("optMirror").checked = !!s.mirror_preview;
     $("optHud").checked = !!s.show_hud;
+    $("optGesture").checked = s.gesture_enabled !== false;
     $("optStable").value = String(s.stable_frames_target || 3);
     $("optSmooth").value = String(s.liveness_smooth_window || 5);
     $("sessionInput").dataset.init = "1";
@@ -1479,10 +1505,42 @@ function renderState(s) {
   $("feedbackTitle").textContent = s.feedback;
   $("feedbackSub").textContent = s.guidance;
 
-  // 3 KPI cards
+  // 4 KPI cards
   setStat("Identity", s.identity_text, s.identity_tone);
   setStat("Liveness", s.liveness_text, s.liveness_tone);
   setStat("Expression", s.expression_text, s.expression_tone);
+  setStat("Gesture", s.gesture_text || "—", s.gesture_label ? "success" : "neutral");
+
+  // Touchless hand gesture action dispatch (debounced server-side with 2s cooldown)
+  if (gestureCancelPending) {
+    $("gestureCancelLive").textContent = (s.gesture_text && s.gesture_text !== "—")
+      ? `Detected: ${s.gesture_text} · 👌 OK confirm · ✊ Fist keep`
+      : "Show 👌 OK to confirm · ✊ Fist to keep registering";
+  }
+  if (s.gesture_enabled && s.gesture_action && s.gesture_action.seq > lastGestureActionSeq) {
+    lastGestureActionSeq = s.gesture_action.seq;
+    const act = s.gesture_action.action;
+    if (gestureCancelPending) {
+      if (act === "confirm_cancel") {
+        confirmGestureCancel();
+      } else if (act === "dismiss_cancel") {
+        dismissGestureCancel();
+      }
+    } else if (act === "open_register" && currentPage !== "register") {
+      switchPage("register");
+      toast("👍 Hand gesture: Opened Register");
+    } else if (act === "capture_shot" && currentPage === "register" && s.can_capture_shot && !regBusy) {
+      captureGuidedShot(false);
+      toast("✌️ Hand gesture: Captured photo");
+    } else if (act === "request_cancel_register") {
+      if (currentPage === "register") {
+        openGestureCancelModal();
+      } else if (currentPage !== "live") {
+        switchPage("live");
+        toast("✋ Hand gesture: Returned to Live");
+      }
+    }
+  }
 
   // Registration, Appearance, Manual Review & Profile counts
   $("btnReview").disabled = !s.can_review;
@@ -1766,6 +1824,27 @@ $("btnDupCancel").onclick = hideDuplicateBox;
 $("btnReview").onclick = () => api("/api/review/request", {}).catch(e => toast(e.message));
 $("btnRegPhotoImport").onclick = () => openImportModal(null);
 
+function openGestureCancelModal() {
+  gestureCancelPending = true;
+  stopAutoCapture();
+  $("modalGestureCancel").classList.add("open");
+  toast("✋ Confirm cancel: show 👌 OK or ✊ Fist");
+}
+function confirmGestureCancel() {
+  gestureCancelPending = false;
+  $("modalGestureCancel").classList.remove("open");
+  if (guidedShots.length > 0) clearGuidedShots();
+  switchPage("live");
+  toast("👌 Confirmed: Cancelled registration & returned to Live");
+}
+function dismissGestureCancel() {
+  gestureCancelPending = false;
+  $("modalGestureCancel").classList.remove("open");
+  toast("✊ Kept registering");
+}
+$("btnGestureCancelConfirm").onclick = confirmGestureCancel;
+$("btnGestureCancelKeep").onclick = dismissGestureCancel;
+
 $("btnReviewCancel").onclick = () => {
   const id = activeReviewId; activeReviewId = null; $("modalReview").classList.remove("open");
   if (id) api("/api/review/cancel", {review_id: id}).catch(() => {});
@@ -2004,11 +2083,13 @@ $("btnImportCommit").onclick = async () => {
 const saveSettings = () => api("/api/settings", {
   mirror_preview: $("optMirror").checked,
   show_hud: $("optHud").checked,
+  gesture_enabled: $("optGesture").checked,
   stable_frames: Number($("optStable").value),
   liveness_smooth_window: Number($("optSmooth").value)
 }).then(() => toast("Settings updated")).catch(e => toast(e.message));
 $("optMirror").onchange = saveSettings;
 $("optHud").onchange = saveSettings;
+$("optGesture").onchange = saveSettings;
 $("optStable").onchange = saveSettings;
 $("optSmooth").onchange = saveSettings;
 

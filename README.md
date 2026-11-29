@@ -11,6 +11,16 @@ app is `python -m attendance_app.gui`. A new local gallery starts empty. See
 [submission readiness](docs/submission_readiness.md) for the setup, results and
 remaining demonstration tasks.
 
+**Cập nhật 28/11/2026 (Individual Innovative Feature — Hand Gesture Recognition):**
+- Bổ sung tính năng điều khiển điểm danh không chạm bằng cử chỉ tay trong module `hand_gesture/` (`data.py`, `model.py`, `train.py`, `infer.py`): MediaPipe `HandLandmarker` (`attendance_app/models/hand_landmarker.task`) chỉ định vị 21 khớp tay, kết hợp mạng PyTorch **`GestureMLP`** (`74 → 128 → 64 → 5`) tự huấn luyện từ đầu trên 5 lớp cử chỉ (`results/hand_gesture/best_model.pt`, `metrics.json`, `confusion_matrix.csv`, `history.csv`).
+- Tích hợp trực tiếp vào Web App (`attendance_app/web.py`, `attendance_app/web_ui.py`) với thẻ **Hand Gesture** real-time, hộp thoại xác nhận hủy 2 bước chống hủy nhầm, công tắc bật/tắt trong *Settings*, chống bấm nhầm (giữ 3 khung hình + cooldown 2 giây):
+  - 👍 **Thumbs Up** $\rightarrow$ Mở trang **Register** (đăng ký mới)
+  - ✌️ **Peace** $\rightarrow$ **Chụp ảnh mẫu** khi đang ở trang Register
+  - ✋ **Open Palm** $\rightarrow$ Mở hộp thoại **hỏi xác nhận hủy Register** (tránh hủy nhầm khi có người vẫy tay ngang qua)
+  - 👌 **OK** $\rightarrow$ **Đồng ý hủy Register** (xóa ảnh đang chụp & quay về trang chủ **Live**)
+  - ✊ **Fist** $\rightarrow$ **Không đồng ý hủy** (đóng hộp thoại, tiếp tục đăng ký)
+- Công cụ thu mẫu tay thật & train lại: `python tools/collect_gesture_data.py` và `python -m hand_gesture.train`. Đã bổ sung 4 bài kiểm thử trong `tests/test_hand_gesture.py` (4/4 OK).
+
 **Cập nhật 25/11/2026:** ổn định trải nghiệm chạy trên máy CPU và chế độ nhiều người:
 - **Khung detect không nháy trên CPU** (`attendance_app/web.py`, `attendance_app/gui.py`): thời gian giữ khung mặt tự thích ứng theo tốc độ suy luận thực tế (`min(1.0s, max(0.5s, 2.2 × thời gian xử lý))`) thay vì cố định `0.5s`.
 - **Giữ tên độc lập cho từng người khi có nhiều người** (`attendance_app/service.py`): bổ sung `face_locks` theo từng `person_id` (giữ trong `2.0s`), giúp người đã xác nhận vẫn giữ tên khi người lạ bước vào gần camera hơn (có thêm kiểm thử tự động trong `tests/test_part6.py`).
